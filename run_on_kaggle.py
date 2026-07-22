@@ -5,7 +5,7 @@ Launch with BOTH GPUs (required for correct utilization):
 
   # From a Kaggle notebook cell (Accelerator: GPU T4 x2):
   !pip install -q -r requirements.txt
-  !accelerate launch --multi_gpu --num_processes 2 --mixed_precision fp16 run_on_kaggle.py
+  !accelerate launch --multi_gpu --num_processes 2 --num_machines 1 --mixed_precision fp16 --dynamo_backend no run_on_kaggle.py
 
   # Or torchrun:
   !torchrun --standalone --nproc_per_node=2 run_on_kaggle.py
