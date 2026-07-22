@@ -205,7 +205,7 @@ def main():
         lr_scheduler_type="cosine",
         optim="adamw_torch",
         dataloader_num_workers=2,
-        ddp_find_unused_parameters=False,
+        ddp_find_unused_parameters=True,  # MidMLP freezes/skips some layer params
         remove_unused_columns=False,
         load_best_model_at_end=True,
         metric_for_best_model="eval_loss",
