@@ -119,7 +119,7 @@ def main():
     if world_size < 2 and not args.force_single_process_guard:
         print(
             "WARNING: only 1 process visible. For 2x T4 use:\n"
-            "  accelerate launch --multi_gpu --num_processes 2 --mixed_precision fp16 run_on_kaggle.py\n"
+            "  accelerate launch --multi_gpu --num_processes 2 --num_machines 1 --mixed_precision fp16 --dynamo_backend no run_on_kaggle.py\n"
             "or:\n"
             "  torchrun --standalone --nproc_per_node=2 run_on_kaggle.py"
         )
@@ -139,13 +139,11 @@ def main():
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    # T4 (Turing) has no bf16 → fp16
-    dtype = torch.float16 if torch.cuda.is_available() else torch.float32
-
-    # Important: no device_map — Accelerate/DDP places the model on each GPU
+    # Keep master weights in FP32. GradScaler + fp16=True will autocast the forward.
+    # Loading the whole model as float16 causes: "Attempting to unscale FP16 gradients."
     model = AutoModelForCausalLM.from_pretrained(
         args.model,
-        dtype=dtype,
+        dtype=torch.float32,
         trust_remote_code=True,
     )
     model.config.use_cache = False
@@ -171,6 +169,16 @@ def main():
 
     # Effective batch ≈ per_device_batch * num_gpus * grad_accum
     # defaults on 2xT4: 2 * 2 * 4 = 16
+    # ~850 steps/epoch at defaults → warmup ~3% ≈ 128 steps over 5 epochs
+    approx_steps = max(
+        1,
+        int(
+            (len(train_ds) / max(1, args.batch_size * world_size * args.grad_accum))
+            * args.epochs
+        ),
+    )
+    warmup_steps = max(1, int(approx_steps * args.warmup_ratio))
+
     sft_args = SFTConfig(
         output_dir=str(args.out),
         num_train_epochs=args.epochs,
@@ -178,7 +186,7 @@ def main():
         per_device_eval_batch_size=1,
         gradient_accumulation_steps=args.grad_accum,
         learning_rate=args.lr,
-        warmup_ratio=args.warmup_ratio,
+        warmup_steps=warmup_steps,
         logging_steps=args.logging_steps,
         eval_strategy="steps",
         eval_steps=args.eval_steps,
@@ -186,7 +194,7 @@ def main():
         save_steps=args.save_steps,
         save_total_limit=3,
         bf16=False,
-        fp16=True,
+        fp16=True,  # mixed precision autocast (T4 has no bf16)
         gradient_checkpointing=True,
         gradient_checkpointing_kwargs={"use_reentrant": False},
         max_length=args.max_length,
@@ -217,7 +225,7 @@ def main():
         print(
             f"Starting MidMLP SFT | train={len(train_ds)} val={len(val_ds)} "
             f"max_length={args.max_length} epochs={args.epochs} "
-            f"effective_batch={eff} dtype=fp16 keep_mlp={keep}"
+            f"effective_batch={eff} mixed_precision=fp16(master=fp32) keep_mlp={keep}"
         )
 
     trainer.train()

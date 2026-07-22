@@ -14,7 +14,9 @@ echo "Launching on ${GPUS} GPUs | epochs=${EPOCHS} max_length=${MAX_LEN}"
 accelerate launch \
   --multi_gpu \
   --num_processes "${GPUS}" \
+  --num_machines 1 \
   --mixed_precision fp16 \
+  --dynamo_backend no \
   run_on_kaggle.py \
   --epochs "${EPOCHS}" \
   --max-length "${MAX_LEN}" \

@@ -47,7 +47,7 @@ model, keep = load_midmlp_model("checkpoints/midmlp_sft/final", device_map="cuda
 !pip install -q -r requirements.txt
 
 # CRITICAL: launch with 2 processes so both T4s are used (DDP)
-!accelerate launch --multi_gpu --num_processes 2 --mixed_precision fp16 run_on_kaggle.py \
+!accelerate launch --multi_gpu --num_processes 2 --num_machines 1 --mixed_precision fp16 --dynamo_backend no run_on_kaggle.py \
   --epochs 5 \
   --max-length 3072 \
   --batch-size 2 \
