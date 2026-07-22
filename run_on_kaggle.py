@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""MidMLP SFT on Kaggle 2x T4 (or any multi-GPU box).
+
+Launch with BOTH GPUs (required for correct utilization):
+
+  # From a Kaggle notebook cell (Accelerator: GPU T4 x2):
+  !pip install -q -r requirements.txt
+  !accelerate launch --multi_gpu --num_processes 2 --mixed_precision fp16 run_on_kaggle.py
+
+  # Or torchrun:
+  !torchrun --standalone --nproc_per_node=2 run_on_kaggle.py
+
+T4 notes:
+  - No bfloat16 → fp16
+  - ~16GB each → longer context + larger micro-batch than a laptop GPU
+
+This script:
+  1) Builds / loads degraded-markdown JSONL pairs
+  2) Loads LFM2.5-350M-Base
+  3) Applies MidMLP (keep middle FFN layers only)
+  4) Runs multi-GPU SFT via TRL + Accelerate DDP
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+IS_KAGGLE = Path("/kaggle/working").exists()
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+DATA_DIR = ROOT / "data"
+OUT_DIR = Path("/kaggle/working/midmlp_sft") if IS_KAGGLE else ROOT / "checkpoints" / "midmlp_sft_kaggle"
+
+PROMPT = """Convert the following unstructured text into Markdown.
+Keep ALL original wording. Do not summarize, delete, paraphrase, or reorder.
+Only add Markdown formatting.
+
+### Text
+{input}
+
+### Markdown
+"""
+
+RESPONSE_TEMPLATE = "### Markdown\n"  # documented separator; dataset uses prompt/completion fields
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="MidMLP SFT for 2x T4 / multi-GPU")
+    p.add_argument("--model", default="LiquidAI/LFM2.5-350M-Base")
+    p.add_argument("--train", default=str(DATA_DIR / "train.jsonl"))
+    p.add_argument("--val", default=str(DATA_DIR / "val.jsonl"))
+    p.add_argument("--out", default=str(OUT_DIR))
+    p.add_argument("--keep-mlp", default="5,6,7,8,9,10")
+    p.add_argument("--max-length", type=int, default=3072, help="Longer context OK on 2xT4")
+    p.add_argument("--epochs", type=float, default=5.0)
+    p.add_argument("--lr", type=float, default=2e-5)
+    p.add_argument("--batch-size", type=int, default=2, help="Per-GPU micro batch")
+    p.add_argument("--grad-accum", type=int, default=4)
+    p.add_argument("--warmup-ratio", type=float, default=0.03)
+    p.add_argument("--logging-steps", type=int, default=10)
+    p.add_argument("--eval-steps", type=int, default=100)
+    p.add_argument("--save-steps", type=int, default=100)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--build-data", action="store_true", help="Force rebuild JSONL")
+    p.add_argument("--n-train", type=int, default=3000)
+    p.add_argument("--n-val", type=int, default=300)
+    p.add_argument(
+        "--force-single-process-guard",
+        action="store_true",
+        help="Allow running without torchrun/accelerate (debug only)",
+    )
+    return p.parse_args()
+
+
+def ensure_data(args) -> None:
+    train_path = Path(args.train)
+    val_path = Path(args.val)
+    if train_path.exists() and val_path.exists() and not args.build_data:
+        print(f"Using existing data: {train_path} / {val_path}")
+        return
+    print("Building dataset (wikipedia-markdown degrade pipeline)...")
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable,
+        str(ROOT / "build_dataset.py"),
+        "--n-train",
+        str(args.n_train),
+        "--n-val",
+        str(args.n_val),
+        "--wiki-articles",
+        "6000",
+    ]
+    subprocess.check_call(cmd, cwd=str(ROOT))
+
+
+def main():
+    args = parse_args()
+    keep = tuple(int(x) for x in args.keep_mlp.split(",") if x.strip() != "")
+
+    from accelerate import PartialState
+    import torch
+    from datasets import load_dataset
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from trl import SFTConfig, SFTTrainer
+
+    from midmlp import apply_mid_mlp, count_trainable, save_midmlp_config
+
+    state = PartialState()
+    world_size = state.num_processes
+    local_rank = state.local_process_index
+
+    if world_size < 2 and not args.force_single_process_guard:
+        print(
+            "WARNING: only 1 process visible. For 2x T4 use:\n"
+            "  accelerate launch --multi_gpu --num_processes 2 --mixed_precision fp16 run_on_kaggle.py\n"
+            "or:\n"
+            "  torchrun --standalone --nproc_per_node=2 run_on_kaggle.py"
+        )
+
+    if state.is_main_process:
+        Path(args.out).mkdir(parents=True, exist_ok=True)
+        ensure_data(args)
+    state.wait_for_everyone()
+
+    if state.is_main_process:
+        print(f"Processes={world_size} | local_rank={local_rank}")
+        print(f"CUDA device count={torch.cuda.device_count()}")
+        for i in range(torch.cuda.device_count()):
+            print(f"  cuda:{i} {torch.cuda.get_device_name(i)}")
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    # T4 (Turing) has no bf16 → fp16
+    dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+
+    # Important: no device_map — Accelerate/DDP places the model on each GPU
+    model = AutoModelForCausalLM.from_pretrained(
+        args.model,
+        dtype=dtype,
+        trust_remote_code=True,
+    )
+    model.config.use_cache = False
+
+    stats = apply_mid_mlp(model, keep_layers=keep)
+    stats["trainable_params"] = count_trainable(model)
+    if state.is_main_process:
+        print(json.dumps(stats, indent=2))
+        save_midmlp_config(args.out, keep_layers=keep, extra=stats)
+        (Path(args.out) / "midmlp_stats.json").write_text(json.dumps(stats, indent=2))
+
+    def format_example(ex):
+        # prompt-completion format → TRL completion_only_loss
+        return {
+            "prompt": PROMPT.format(input=ex["input"]),
+            "completion": ex["output"].rstrip() + tokenizer.eos_token,
+        }
+
+    train_ds = load_dataset("json", data_files=args.train, split="train")
+    val_ds = load_dataset("json", data_files=args.val, split="train")
+    train_ds = train_ds.map(format_example, remove_columns=train_ds.column_names)
+    val_ds = val_ds.map(format_example, remove_columns=val_ds.column_names)
+
+    # Effective batch ≈ per_device_batch * num_gpus * grad_accum
+    # defaults on 2xT4: 2 * 2 * 4 = 16
+    sft_args = SFTConfig(
+        output_dir=str(args.out),
+        num_train_epochs=args.epochs,
+        per_device_train_batch_size=args.batch_size,
+        per_device_eval_batch_size=1,
+        gradient_accumulation_steps=args.grad_accum,
+        learning_rate=args.lr,
+        warmup_ratio=args.warmup_ratio,
+        logging_steps=args.logging_steps,
+        eval_strategy="steps",
+        eval_steps=args.eval_steps,
+        save_strategy="steps",
+        save_steps=args.save_steps,
+        save_total_limit=3,
+        bf16=False,
+        fp16=True,
+        gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False},
+        max_length=args.max_length,
+        packing=False,
+        completion_only_loss=True,
+        report_to="none",
+        seed=args.seed,
+        lr_scheduler_type="cosine",
+        optim="adamw_torch",
+        dataloader_num_workers=2,
+        ddp_find_unused_parameters=False,
+        remove_unused_columns=False,
+        load_best_model_at_end=True,
+        metric_for_best_model="eval_loss",
+        greater_is_better=False,
+    )
+
+    trainer = SFTTrainer(
+        model=model,
+        args=sft_args,
+        train_dataset=train_ds,
+        eval_dataset=val_ds,
+        processing_class=tokenizer,
+    )
+
+    if state.is_main_process:
+        eff = args.batch_size * max(world_size, 1) * args.grad_accum
+        print(
+            f"Starting MidMLP SFT | train={len(train_ds)} val={len(val_ds)} "
+            f"max_length={args.max_length} epochs={args.epochs} "
+            f"effective_batch={eff} dtype=fp16 keep_mlp={keep}"
+        )
+
+    trainer.train()
+
+    if state.is_main_process:
+        final_dir = Path(args.out) / "final"
+        trainer.save_model(str(final_dir))
+        tokenizer.save_pretrained(str(final_dir))
+        save_midmlp_config(final_dir, keep_layers=keep, extra=stats)
+        print(f"Saved to {final_dir}")
+        if IS_KAGGLE:
+            print("Kaggle output: /kaggle/working/midmlp_sft/final")
+
+
+if __name__ == "__main__":
+    main()

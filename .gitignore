@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.env
+
+# Data caches / heavy artifacts
+checkpoints/
+poc_results*/
+data_raw/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+
+# Keep processed JSONL training data (small)
+# data/*.jsonl is tracked
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+*.log
+
+# Kaggle local working copies
+/kaggle/
+wandb/
+runs/

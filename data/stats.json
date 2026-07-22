@@ -1,0 +1,37 @@
+{
+  "train": {
+    "n": 2715,
+    "by_source": {
+      "wikipedia-markdown": 2636,
+      "mdfiles": 79
+    },
+    "token_avg": 715.7,
+    "token_min": 350,
+    "token_max": 1831,
+    "structure_counts": {
+      "heading": 2677,
+      "list": 1260,
+      "bold": 2438,
+      "code": 76,
+      "table": 1551
+    }
+  },
+  "val": {
+    "n": 300,
+    "by_source": {
+      "wikipedia-markdown": 291,
+      "mdfiles": 9
+    },
+    "token_avg": 723.0,
+    "token_min": 350,
+    "token_max": 1163,
+    "structure_counts": {
+      "heading": 300,
+      "list": 145,
+      "bold": 269,
+      "code": 6,
+      "table": 183
+    }
+  },
+  "total_pairs_built": 3015
+}
