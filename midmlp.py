@@ -15,51 +15,24 @@ MIDMLP_CONFIG_NAME = "midmlp_config.json"
 
 
 class ZeroMLP(nn.Module):
-    """Drop-in FFN that contributes nothing to the residual stream."""
+    """FFN stub that adds nothing to the residual stream.
+
+    Uses ``x * 0`` (not ``zeros_like``) so autograd still touches upstream
+    ``ffn_norm`` weights — required for DistributedDataParallel.
+    """
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.zeros_like(x)
-
-
-def _layer_forward_skip_ffn(
-    self,
-    hidden_states: torch.Tensor,
-    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-    attention_mask: torch.Tensor | None = None,
-    position_ids: torch.LongTensor | None = None,
-    past_key_values=None,
-    **kwargs,
-) -> torch.Tensor:
-    """Same as Lfm2DecoderLayer.forward but without the FFN residual."""
-    residual = hidden_states
-    if self.is_attention_layer:
-        hidden_states, _ = self.self_attn(
-            hidden_states=self.operator_norm(hidden_states),
-            position_embeddings=position_embeddings,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            **kwargs,
-        )
-    else:
-        hidden_states = self.conv(
-            hidden_states=self.operator_norm(hidden_states),
-            past_key_values=past_key_values,
-            attention_mask=attention_mask,
-            seq_idx=kwargs.get("seq_idx"),
-        )
-    return hidden_states + residual
+        return x * 0
 
 
 def apply_mid_mlp(
     model: nn.Module,
     keep_layers: tuple[int, ...] | list[int] = DEFAULT_KEEP_MLP_LAYERS,
 ) -> dict:
-    """Replace non-kept layer MLPs with a no-FFN path and free/freeze unused params.
+    """Replace non-kept layer MLPs with ZeroMLP and free their parameters.
 
-    Important for DDP: ZeroMLP(zeros_like) disconnects autograd from ``ffn_norm``,
-    which leaves unused parameters and crashes DistributedDataParallel unless those
-    norms are frozen and/or the FFN path is skipped entirely.
+    Does not reimplement layer.forward (HF LFM2 conv/attn signatures vary by
+    transformers version). ZeroMLP keeps the original forward path intact.
     """
     keep = set(int(i) for i in keep_layers)
     layers = model.model.layers
@@ -74,26 +47,20 @@ def apply_mid_mlp(
         if idx in keep:
             kept += 1
             continue
-
         layer.feed_forward = ZeroMLP()
-        # Skip FFN+ffn_norm in forward so those params never need grads
-        layer.forward = _layer_forward_skip_ffn.__get__(layer, layer.__class__)
-        if hasattr(layer, "ffn_norm"):
-            for p in layer.ffn_norm.parameters():
-                p.requires_grad_(False)
         removed += 1
 
-    after = sum(p.numel() for p in model.parameters() if p.requires_grad)
-
+    after = sum(p.numel() for p in model.parameters())
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     return {
         "num_layers": len(layers),
         "mlp_kept_layers": sorted(keep),
         "mlp_removed_layers": removed,
         "mlp_kept_count": kept,
         "params_before": before,
-        "trainable_params_after": after,
-        "params_after": sum(p.numel() for p in model.parameters()),
-        "params_removed": before - sum(p.numel() for p in model.parameters()),
+        "params_after": after,
+        "params_removed": before - after,
+        "trainable_params_after": trainable,
     }
 
 
