@@ -65,18 +65,28 @@ def parse_args():
     p.add_argument("--grad-accum", type=int, default=4)
     p.add_argument("--warmup-ratio", type=float, default=0.03)
     p.add_argument("--logging-steps", type=int, default=10)
-    p.add_argument("--eval-steps", type=int, default=100)
-    p.add_argument("--save-steps", type=int, default=100)
+    p.add_argument("--eval-steps", type=int, default=200)
+    p.add_argument("--save-steps", type=int, default=200)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--build-data", action="store_true", help="Force rebuild JSONL")
     p.add_argument("--n-train", type=int, default=3000)
     p.add_argument("--n-val", type=int, default=300)
+    p.add_argument(
+        "--resume",
+        default="auto",
+        help="Resume path, 'auto' (latest checkpoint under --out), or 'none'",
+    )
     p.add_argument(
         "--force-single-process-guard",
         action="store_true",
         help="Allow running without torchrun/accelerate (debug only)",
     )
     return p.parse_args()
+
+
+def find_latest_checkpoint(out_dir: Path) -> str | None:
+    ckpts = sorted(out_dir.glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[-1]))
+    return str(ckpts[-1]) if ckpts else None
 
 
 def ensure_data(args) -> None:
@@ -107,10 +117,23 @@ def main():
     from accelerate import PartialState
     import torch
     from datasets import load_dataset
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerCallback
     from trl import SFTConfig, SFTTrainer
 
     from midmlp import apply_mid_mlp, count_trainable, save_midmlp_config
+
+    class _CudaCacheCallback(TrainerCallback):
+        """Reduce peak RAM/VRAM spikes around eval/save (Kaggle SIGKILL -9)."""
+
+        def on_evaluate(self, args, state, control, **kwargs):
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            return control
+
+        def on_save(self, args, state, control, **kwargs):
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            return control
 
     state = PartialState()
     world_size = state.num_processes
@@ -192,7 +215,10 @@ def main():
         eval_steps=args.eval_steps,
         save_strategy="steps",
         save_steps=args.save_steps,
-        save_total_limit=3,
+        # Kaggle often SIGKILL (-9) while dumping optimizer+model; save model only
+        save_total_limit=1,
+        save_only_model=True,
+        save_safetensors=True,
         bf16=False,
         fp16=True,  # mixed precision autocast (T4 has no bf16)
         gradient_checkpointing=True,
@@ -204,12 +230,11 @@ def main():
         seed=args.seed,
         lr_scheduler_type="cosine",
         optim="adamw_torch",
-        dataloader_num_workers=2,
-        ddp_find_unused_parameters=True,  # MidMLP freezes/skips some layer params
+        dataloader_num_workers=0,  # lower host RAM on Kaggle
+        ddp_find_unused_parameters=True,  # MidMLP ZeroMLP path
         remove_unused_columns=False,
-        load_best_model_at_end=True,
-        metric_for_best_model="eval_loss",
-        greater_is_better=False,
+        # Avoid keeping/reloading an extra "best" copy (RAM spike / SIGKILL)
+        load_best_model_at_end=False,
     )
 
     trainer = SFTTrainer(
@@ -218,7 +243,16 @@ def main():
         train_dataset=train_ds,
         eval_dataset=val_ds,
         processing_class=tokenizer,
+        callbacks=[_CudaCacheCallback()],
     )
+
+    resume_from = None
+    if args.resume == "auto":
+        resume_from = find_latest_checkpoint(Path(args.out))
+    elif args.resume not in ("none", "", None):
+        resume_from = args.resume
+    if state.is_main_process and resume_from:
+        print(f"Resuming from {resume_from}")
 
     if state.is_main_process:
         eff = args.batch_size * max(world_size, 1) * args.grad_accum
@@ -228,9 +262,12 @@ def main():
             f"effective_batch={eff} mixed_precision=fp16(master=fp32) keep_mlp={keep}"
         )
 
-    trainer.train()
+    trainer.train(resume_from_checkpoint=resume_from)
 
+    state.wait_for_everyone()
     if state.is_main_process:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         final_dir = Path(args.out) / "final"
         trainer.save_model(str(final_dir))
         tokenizer.save_pretrained(str(final_dir))
