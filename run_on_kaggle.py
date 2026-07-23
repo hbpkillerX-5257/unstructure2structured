@@ -89,6 +89,57 @@ def find_latest_checkpoint(out_dir: Path) -> str | None:
     return str(ckpts[-1]) if ckpts else None
 
 
+_WEIGHT_FILES = (
+    "model.safetensors",
+    "pytorch_model.bin",
+    "model.safetensors.index.json",
+    "pytorch_model.bin.index.json",
+)
+
+
+def checkpoint_has_weights(path: Path) -> bool:
+    return path.is_dir() and any((path / name).exists() for name in _WEIGHT_FILES)
+
+
+def describe_checkpoint(path: Path) -> str:
+    if not path.exists():
+        return f"path does not exist: {path}"
+    if not path.is_dir():
+        return f"not a directory: {path}"
+    entries = sorted(p.name for p in path.iterdir())
+    return f"{path} contents ({len(entries)}): {entries[:40]}"
+
+
+def prepare_resume_checkpoint(resume: str, out_dir: Path) -> str:
+    """Validate HF Trainer checkpoint; copy out of /kaggle/input if needed."""
+    import shutil
+
+    src = Path(resume)
+    if not checkpoint_has_weights(src):
+        raise FileNotFoundError(
+            "Not a valid Transformers checkpoint (need model.safetensors or pytorch_model.bin).\n"
+            f"{describe_checkpoint(src)}\n"
+            "If this was from a SIGKILL mid-save, the folder is incomplete — use an earlier "
+            "checkpoint or start with --resume none.\n"
+            "Inspect with: !ls -lh YOUR_CHECKPOINT_PATH"
+        )
+
+    # Kaggle input is read-only; copy into working so Trainer can read reliably
+    if str(src).startswith("/kaggle/input"):
+        dest = out_dir / src.name
+        if state_is_main := True:  # noqa: placeholder replaced below
+            pass
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            shutil.rmtree(dest)
+        print(f"Copying checkpoint {src} -> {dest}")
+        shutil.copytree(src, dest)
+        if not checkpoint_has_weights(dest):
+            raise FileNotFoundError(f"Copy failed validation: {describe_checkpoint(dest)}")
+        return str(dest)
+    return str(src)
+
+
 def ensure_data(args) -> None:
     train_path = Path(args.train)
     val_path = Path(args.val)
