@@ -218,7 +218,6 @@ def main():
         # Kaggle often SIGKILL (-9) while dumping optimizer+model; save model only
         save_total_limit=1,
         save_only_model=True,
-        save_safetensors=True,
         bf16=False,
         fp16=True,  # mixed precision autocast (T4 has no bf16)
         gradient_checkpointing=True,
